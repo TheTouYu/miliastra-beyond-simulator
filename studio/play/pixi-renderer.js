@@ -244,12 +244,29 @@ export class PixiPlayRenderer {
       this.app.render()
       return
     }
+    // A resolution change must land in the SAME task as the repaint that
+    // follows it: renderer.resize() blanks the drawing buffer immediately,
+    // and under load the next poll-driven render can be seconds away — the
+    // compositor would present the blank buffer as a black screen/box.
+    if (this.__pendingResolution) {
+      const next = this.__pendingResolution
+      this.__pendingResolution = 0
+      if (Math.abs((renderer.resolution || 1) - next) >= 0.01) {
+        renderer.resolution = next
+        renderer.resize(this.canvasWidth, this.canvasHeight)
+        this.__dirtyFull = true
+      }
+    }
     const res = renderer.resolution || 1
     const W = this.canvasWidth, H = this.canvasHeight
     let rects = this.__dirtyFull ? [[0, 0, W, H]] : (this.__dirtyRects || [])
     this.__dirtyRects = []
     this.__dirtyFull = false
     if (!rects.length) rects = [[0, 0, W, H]] // a requested render always paints
+    // Self-heal: whatever the environment did to the drawing buffer (GPU
+    // eviction, driver quirks), repaint it fully at a low cadence so any
+    // stale or blank region converges back to the scene within seconds.
+    if (performance.now() - (this.__lastFullRenderAt || 0) > 3000) this.__dirtyFull = true
     // Union-merge intersecting rectangles only while the list stays long;
     // each merged box costs one extra render pass, so scattering wins over
     // covering untouched pixels.
@@ -270,8 +287,10 @@ export class PixiPlayRenderer {
       }
     }
     const total = rects.reduce((sum, [x, y, w, h]) => sum + w * h, 0)
-    if (rects.length === 1 && total >= W * H * 0.95) {
+    const full = rects.length === 1 && total >= W * H * 0.95
+    if (full) {
       this.app.render()
+      this.__lastFullRenderAt = performance.now()
       return
     }
     gl.enable(gl.SCISSOR_TEST)
@@ -296,17 +315,14 @@ export class PixiPlayRenderer {
   // Dynamic resolution: software GL raster cost scales with pixel count.
   // Under sustained stress (even after render pacing) the backing resolution
   // steps down so the canvas keeps a high frame rate with slightly softer
-  // pixels; a long healthy stretch restores full resolution.
+  // pixels; a long healthy stretch restores full resolution. The change is
+  // only STORED here and applied inside the next flush, where the resize and
+  // the repaint happen atomically (resizing blanks the drawing buffer).
   __applyResolution(res) {
     const next = Math.max(0.5, Math.min(this.__baseResolution || 1, res))
-    if (Math.abs((this.app.renderer.resolution || 1) - next) < 0.01) return false
-    this.app.renderer.resolution = next
-    const w = this.canvasWidth, h = this.canvasHeight
-    if (w && h) {
-      this.app.renderer.resize(w, h)
-      this.__renderPending = true
-      this.__dirtyFull = true
-    }
+    const current = this.__pendingResolution || this.app.renderer.resolution || 1
+    if (Math.abs(current - next) < 0.01) return false
+    this.__pendingResolution = next
     return true
   }
 
@@ -990,6 +1006,15 @@ export class PixiPlayRenderer {
     if (scene.reset) {
       this.clearNodes()
       this.__dirtyFull = true
+      // Huge scenes cost seconds for the very first full raster under load;
+      // start them at a reduced backing resolution so the first paint lands
+      // fast, and let the adaptive ladder restore sharpness once healthy.
+      if (!this.__startResolutionChosen && scene.nodes?.length) {
+        this.__startResolutionChosen = true
+        let area = 0
+        for (const node of scene.nodes) area += (node.sourceWidth || 0) * (node.sourceHeight || 0)
+        if (area > 12000000 && (this.__baseResolution || 1) > 0.75) this.__pendingResolution = 0.75
+      }
     }
     for (const id of scene.removed || []) this.removeNode(id)
     const list = scene.reset ? scene.nodes : scene.changed
