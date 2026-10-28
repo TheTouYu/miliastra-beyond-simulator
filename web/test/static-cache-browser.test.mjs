@@ -95,3 +95,65 @@ test('static sibling runs bake, survive a member leaving, and match the CPU refe
       `${label} @${x},${y} GPU=${gpu.map(v => v.toFixed(0))} ref=${expected.map(v => v.toFixed(0))}`))
   }
 })
+
+test('a run with runaway bounds is capped, never allocates a monster texture, and members stay visible', {
+  skip: !process.env.QXQY_BROWSER, timeout: 120_000,
+}, async t => {
+  const bundle = await build({
+    stdin: {
+      contents: `
+        import { PixiPlayRenderer } from '${join(root, 'studio/play/pixi-renderer.js')}'
+        import { Rectangle } from 'pixi.js'
+        window.PixiPlayRenderer = PixiPlayRenderer
+        window.Rectangle = Rectangle
+      `,
+      sourcefile: 'static-cache-cap-test.js', resolveDir: root,
+    },
+    bundle: true, platform: 'browser', format: 'esm', write: false, logLevel: 'silent',
+    nodePaths: [join(root, 'studio/node_modules')],
+  })
+  const app = createServer((req, res) => {
+    res.setHeader('content-type', req.url === '/bundle.js' ? 'text/javascript' : 'text/html')
+    res.end(req.url === '/bundle.js' ? bundle.outputFiles[0].text : '<!doctype html><canvas></canvas><script type="module" src="/bundle.js"></script>')
+  })
+  await new Promise(resolve => app.listen(0, '127.0.0.1', resolve))
+  const directory = mkdtempSync(join(tmpdir(), 'qxqy-cap-'))
+  let browser
+  t.after(async () => { await browser?.close(); await new Promise(resolve => app.close(resolve)); rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) })
+  browser = await startTestBrowser(directory)
+  await browser.navigate(`http://127.0.0.1:${app.address().port}`)
+  await browser.wait('window.PixiPlayRenderer')
+
+  // three settled siblings, one with a runaway height (the failure that
+  // painted a 1525x125243 texture black over the whole screen in play)
+  const scene = {
+    format: 'tree-v1', reset: true, nodes: [
+      { id: 1, parent: null, z: 10, group: true, kind: 'container', matrix: { a: 1, b: 0, c: 0, d: 1, tx: 160, ty: 100 }, sourceWidth: 320, sourceHeight: 200, name: 'root' },
+      { id: 2, parent: 1, z: 9, kind: 'image', primitive: 'rect', imageColor: 0xff336699, imageSource: 'StaticReference', imageId: 100001, sourceWidth: 320, sourceHeight: 200, matrix: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } },
+      { id: 3, parent: 1, z: 8, kind: 'image', primitive: 'rect', imageColor: 0xff44cc88, imageSource: 'StaticReference', imageId: 100001, sourceWidth: 300, sourceHeight: 20000, matrix: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } },
+      { id: 4, parent: 1, z: 7, kind: 'image', primitive: 'circle', imageColor: 0xffddaa22, imageSource: 'StaticReference', imageId: 100002, sourceWidth: 40, sourceHeight: 40, matrix: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } },
+    ],
+  }
+  const out = await browser.evaluate(`(async () => {
+    const renderer = new window.PixiPlayRenderer(document.querySelector('canvas'))
+    await renderer.ready
+    await renderer.applyScene(${JSON.stringify(scene)}, 320, 200)
+    for (let i = 0; i < 12; i++) await renderer.applyScene({ format: 'tree-v1', reset: false, changed: [] }, 320, 200)
+    let maxTexPx = 0, runCount = 0
+    for (const host of [renderer.app.stage, ...renderer.nodes.values()]) {
+      for (const run of host.__staticRuns || []) {
+        runCount++
+        if (run.texture) maxTexPx = Math.max(maxTexPx, run.texture.width * run.texture.height)
+      }
+    }
+    const pixels = renderer.app.renderer.extract.pixels({ target: renderer.app.stage, frame: new window.Rectangle(0, 0, 320, 200) })
+    // the runaway rect is clipped to the canvas: its on-screen part must render
+    const px = (x, y) => [pixels.pixels[(y * 320 + x) * 4], pixels.pixels[(y * 320 + x) * 4 + 1], pixels.pixels[(y * 320 + x) * 4 + 2], pixels.pixels[(y * 320 + x) * 4 + 3]]
+    return { runCount, maxTexPx, bg: px(160, 20), runaway: px(20, 100), circle: px(160, 100) }
+  })()`)
+  assert.ok(out.maxTexPx <= 8000000, `baked texture must stay under the cap, got ${out.maxTexPx}`)
+  const green = out.bg.map(v => v > 40)
+  assert.ok(green.every(Boolean), `background rect must stay visible, got ${out.bg}`)
+  const circleVisible = out.circle[0] > 150 && out.circle[1] > 120
+  assert.ok(circleVisible, `circle must stay visible over the runaway rect, got ${out.circle}`)
+})

@@ -822,9 +822,15 @@ export class PixiPlayRenderer {
     const { layer, proxy } = run
     const bounds = layer.getLocalBounds()
     this.__dirtyFull = true
-    if (!Number.isFinite(bounds.width) || !Number.isFinite(bounds.height) || bounds.width <= 0 || bounds.height <= 0) return
+    if (!Number.isFinite(bounds.width) || !Number.isFinite(bounds.height) || bounds.width <= 0 || bounds.height <= 0) return false
     const res = this.app.renderer.resolution || 1
     const w = Math.max(1, Math.ceil(bounds.width)), h = Math.max(1, Math.ceil(bounds.height))
+    // One member with runaway bounds (a stray autosize, an extreme tween
+    // scale) must not allocate a monster texture: beyond the GL texture
+    // limit the allocation silently fails and the proxy paints black over
+    // the whole screen. Skip the bake; the caller dissolves the run and the
+    // members keep rendering directly.
+    if (Math.ceil(w * res) > 4096 || Math.ceil(h * res) > 4096 || w * h > 8000000) return false
     if (!run.texture || run.texture.width !== w || run.texture.height !== h) {
       run.texture?.destroy(true)
       run.texture = RenderTexture.create({ width: w, height: h, resolution: res })
@@ -835,6 +841,7 @@ export class PixiPlayRenderer {
     layer.position.set(0, 0)
     proxy.position.set(bounds.x, bounds.y)
     proxy.visible = true
+    return true
   }
 
   __regroupStatics() {
@@ -870,7 +877,7 @@ export class PixiPlayRenderer {
         if (!run.layer.children.length) { this.__dissolveRun(run); continue }
         if (run.__rebuild) {
           run.__rebuild = false
-          this.__bakeRun(run)
+          if (!this.__bakeRun(run)) this.__dissolveRun(run)
         }
       }
       const settledIdx = []
@@ -903,8 +910,20 @@ export class PixiPlayRenderer {
       // absorb into an adjacent surviving run when possible (one rebake);
       // otherwise create a new run. Never dissolve on partition drift.
       const runs = host.__staticRuns ||= []
+      const res = this.app.renderer.resolution || 1
       for (const run of desired) {
         if (run.some(m => m.parent !== host)) continue // moved since scan; next frame
+        // Pre-check the union bounds: a run covering more than the bake cap
+        // (see __bakeRun) is skipped outright instead of forming and being
+        // torn down again every cooldown period.
+        let ux0 = Infinity, uy0 = Infinity, ux1 = -Infinity, uy1 = -Infinity, measurable = true
+        for (const m of run) {
+          const b = m.__wr
+          if (!b) { measurable = false; break }
+          ux0 = Math.min(ux0, b[0]); uy0 = Math.min(uy0, b[1])
+          ux1 = Math.max(ux1, b[0] + b[2]); uy1 = Math.max(uy1, b[1] + b[3])
+        }
+        if (measurable && ((ux1 - ux0) * res > 4096 || (uy1 - uy0) * res > 4096 || (ux1 - ux0) * (uy1 - uy0) > 8000000)) continue
         const lo = Math.min(...run.map(m => m.zIndex)), hi = Math.max(...run.map(m => m.zIndex))
         const absorber = runs.find(r => {
           const z = r.layer.children.map(m => m.zIndex)
@@ -917,7 +936,7 @@ export class PixiPlayRenderer {
         if (absorber) {
           for (const member of run) absorber.layer.addChild(member)
           absorber.proxy.zIndex = Math.min(absorber.proxy.zIndex, lo)
-          this.__bakeRun(absorber)
+          if (!this.__bakeRun(absorber)) this.__dissolveRun(absorber)
           continue
         }
         const layer = new Container()
@@ -934,7 +953,7 @@ export class PixiPlayRenderer {
         const entry = { layer, proxy, texture: null, host }
         layer.__run = entry
         runs.push(entry)
-        this.__bakeRun(entry)
+        if (!this.__bakeRun(entry)) this.__dissolveRun(entry)
       }
     }
   }
