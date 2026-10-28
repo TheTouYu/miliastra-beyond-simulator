@@ -55,6 +55,8 @@
       const stage = $('stage')
       const cv = $('cv')
       const renderer = new PixiPlayRenderer(cv, { fontReady: loadBrowserFont() })
+      // Exposed for embedding hosts and health checks (frame pacing state).
+      window.__qxqyPlayRenderer = renderer
       const shell = $('shell')
       const workspace = $('workspace')
       const logView = $('logView')
@@ -78,6 +80,14 @@
         if (closing && action !== 'stop') return Promise.reject(new Error(t('试玩正在关闭')))
         return embeddedApi ? embeddedApi(action, args) : request(action, args)
       }
+
+      // Poll-driven UI updates run ~30x/s. Assigning textContent unconditionally
+      // invalidates layout/paint even when nothing changed, which keeps the
+      // compositor busy on software-GL machines and starves rAF. Write only on
+      // real changes.
+      function setText(el, text) {
+        if (el.__qxqyText !== text) { el.__qxqyText = text; el.textContent = text }
+      }
       async function request(action, args) {
         const response = await fetch(API, {
           method: 'POST',
@@ -92,8 +102,11 @@
 
       function renderVars(rows) {
         const host = $('serverVars')
-        host.replaceChildren()
         const list = Array.isArray(rows) ? rows : []
+        const key = JSON.stringify(list)
+        if (host.__qxqyVarsKey === key) return
+        host.__qxqyVarsKey = key
+        host.replaceChildren()
         $('varCount').textContent = list.length + t(' 项')
         if (!list.length) {
           const empty = document.createElement('div')
@@ -151,9 +164,14 @@
         $('loading').classList.add('hidden')
       }
 
+      let statusUiAt = 0
       function applyStatus(next) {
-        $('frame').textContent = 'Frame ' + (next.frame || 0)
-        $('time').textContent = Number(next.time || 0).toFixed(2) + 's'
+        const now = performance.now()
+        if (now - statusUiAt > 250) {
+          statusUiAt = now
+          setText($('frame'), 'Frame ' + (next.frame || 0))
+          setText($('time'), Number(next.time || 0).toFixed(2) + 's')
+        }
         $('pause').textContent = next.paused ? t('▶ 继续运行') : t('Ⅱ 暂停运行')
         $('pause').disabled = false
         $('step').disabled = !next.paused
@@ -226,19 +244,19 @@
         fitStage()
         syncDeviceSelect(next)
         syncPlayerSelects(next)
-        $('resolution').textContent = next.canvasWidth + '×' + next.canvasHeight
+        setText($('resolution'), next.canvasWidth + '×' + next.canvasHeight)
         const viewLabel = next.playerCount > 1 ? (t(' · 玩家') + (next.viewPlayerIndex || 1)) : ''
-        $('stageLabel').textContent = next.canvasWidth + '×' + next.canvasHeight + viewLabel + t(' · 点击输入')
+        setText($('stageLabel'), next.canvasWidth + '×' + next.canvasHeight + viewLabel + t(' · 点击输入'))
         applyStatus(next)
         $('stop').disabled = false
         $('restart').classList.add('hidden')
-        $('state').textContent = next.mountError ? t('⚠ 脚本挂载失败') : next.paused ? t('Ⅱ 已暂停') : t('● 试玩运行中')
+        setText($('state'), next.mountError ? t('⚠ 脚本挂载失败') : next.paused ? t('Ⅱ 已暂停') : t('● 试玩运行中'))
         $('state').className = next.mountError ? 'error' : 'live'
         renderTree(next)
         renderVars(next.serverVars)
-        $('log').textContent = (next.logs || []).slice(-100).map((entry) => Number(entry.time || 0).toFixed(2).padStart(7, ' ') + '  [' + entry.level + ']  ' + entry.text).join('\n')
-        $('serverLog').textContent = (next.serverLogs || next.server?.logs || []).slice(-100).map((entry) => Number(entry.time || 0).toFixed(2).padStart(7, ' ') + '  [' + entry.level + ']  ' + entry.text).join('\n')
-        $('caseHint').textContent = (next.history && next.history.length ? (t('已记录 ') + next.history.length + t(' 步')) : t('先试玩，再保存回放'))
+        setText($('log'), (next.logs || []).slice(-100).map((entry) => Number(entry.time || 0).toFixed(2).padStart(7, ' ') + '  [' + entry.level + ']  ' + entry.text).join('\n'))
+        setText($('serverLog'), (next.serverLogs || next.server?.logs || []).slice(-100).map((entry) => Number(entry.time || 0).toFixed(2).padStart(7, ' ') + '  [' + entry.level + ']  ' + entry.text).join('\n'))
+        setText($('caseHint'), (next.history && next.history.length ? (t('已记录 ') + next.history.length + t(' 步')) : t('先试玩，再保存回放')))
         if (next.mountError) setView('log')
       }
 
@@ -258,7 +276,7 @@
         onStatus: applyStatus,
         onError: showError,
         onAudioStatus: status => {
-          $('audio').textContent = !status.unlocked ? t('开启声音') : status.muted ? t('声音已关闭') : t('声音已开启')
+          setText($('audio'), !status.unlocked ? t('开启声音') : status.muted ? t('声音已关闭') : t('声音已开启'))
           $('audio').title = status.error || (!status.unlocked ? t('点击或在画布内操作以解锁音效') : t('切换静音'))
         },
         isActive: () => !closing,

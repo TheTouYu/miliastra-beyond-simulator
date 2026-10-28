@@ -1,4 +1,4 @@
-import { Application, CanvasSource, ImageSource, Container, DOMAdapter, Graphics, Matrix, Mesh, MeshGeometry, Sprite, Text, TextStyle, Texture } from 'pixi.js'
+import { Application, CanvasSource, ImageSource, Container, DOMAdapter, Graphics, Matrix, Mesh, MeshGeometry, RenderTexture, Sprite, Text, TextStyle, Texture } from 'pixi.js'
 import { imageFillRect } from './image-fill.js'
 import { imageMaskSpec, paintMaskCanvas, maskedPaintScene } from './image-mask.js'
 import { scrollBarGeometry, visibleTextLines, intersectClipPolygons } from './scroll-geometry.js'
@@ -155,7 +155,12 @@ export class PixiPlayRenderer {
       // the logical canvas dimensions on every renderer resize.
       autoDensity: false,
       resolution: Math.min(2, window.devicePixelRatio || 1),
-      antialias: true,
+      // MSAA quadruples rasterized samples per fragment; on software GL
+      // (SwiftShader — headless and fallback environments) it alone halves the
+      // full-redraw ceiling of a 1600x900 canvas (~61 -> ~32 fps for a single
+      // quad). Play scenes are flat-color 2D UI whose text is pre-rendered into
+      // canvas textures, so context-level MSAA is not worth its cost.
+      antialias: false,
       backgroundAlpha: 0,
       preference: 'webgl',
       powerPreference: 'high-performance',
@@ -164,6 +169,52 @@ export class PixiPlayRenderer {
     app.stage.eventMode = 'none'
     app.stage.sortableChildren = true
     this.app = app
+    this.__startFrameHeartbeat()
+  }
+
+  // A tiny rAF heartbeat tracks the page frame rate from inside the renderer.
+  // When software GL (or a loaded machine) cannot keep up with one canvas
+  // repaint per poll, queued raster work starves the compositor and rAF
+  // collapses to ~1fps. The heartbeat lets applyScene pace itself: render
+  // every k-th poll while frames are slow, drift back when they recover.
+  // The stride only stays high when a render itself visibly drags rAF (the
+  // gap right after a repaint stays wider than the median gap) — a machine
+  // that is merely busy must not punish the canvas frame rate for it.
+  __startFrameHeartbeat() {
+    let last = performance.now()
+    let adjustedAt = 0
+    const gaps = []
+    const tick = now => {
+      const dt = now - last
+      last = now
+      gaps.push(dt)
+      if (gaps.length > 90) gaps.shift()
+      // attribute the first rAF gap after a repaint submission to that repaint
+      if (this.__lastRenderAt != null && !this.__renderGapSpent) {
+        this.__lastPostRenderGap = dt
+        this.__renderGapSpent = true
+      }
+      if (now - adjustedAt > 700) {
+        adjustedAt = now
+        const sorted = [...gaps].sort((a, b) => a - b)
+        const median = sorted[Math.floor(sorted.length / 2)] || 16
+        this.__rafInterval = median
+        const stride = this.__renderStride || 1
+        // Throttle canvas repaints while the page frame rate is bad. Recovery
+        // is deliberately slow: after a collapse, a long healthy stretch is
+        // required before probing a higher canvas rate again, otherwise the
+        // page oscillates between slideshow and throttled modes.
+        if (median > 50 && stride < 8) {
+          this.__renderStride = stride + 1
+          this.__lastCollapseAt = now
+        } else if (median < 25 && stride > 1 && now - (this.__lastCollapseAt || 0) > 15000) {
+          this.__renderStride = stride - 1
+          this.__lastCollapseAt = now - 8000 // probe window: collapse re-locks quickly
+        }
+      }
+      if (!this.disposed) requestAnimationFrame(tick)
+    }
+    requestAnimationFrame(tick)
   }
 
   resize(width, height) {
@@ -173,6 +224,9 @@ export class PixiPlayRenderer {
     this.canvasWidth = w
     this.canvasHeight = h
     this.app.renderer.resize(w, h)
+    // A WebGL resize drops the drawing buffer contents; the next applyScene
+    // must repaint even when the scene itself did not change.
+    this.__renderPending = true
   }
 
   createNode(item, { group = false } = {}) {
@@ -182,6 +236,7 @@ export class PixiPlayRenderer {
     root.sortableChildren = true
     root.__runtimeId = item.id
     root.__group = !!group
+    root.__staticFrame = this.__frameNo || 0
     this.nodes.set(item.id, root)
     this.app.stage.addChild(root)
     return root
@@ -295,6 +350,7 @@ export class PixiPlayRenderer {
         if (item?.kind !== 'image' || imageAssetKey(item.imageId, item.imageSource) !== key) continue
         root.__visualKey = ''
         this.updateNode(root, item, { nested: !root.__flat && item.parent != null })
+        this.__markNodeChanged(root)
       }
       this.app?.render()
     }).catch(error => { entry.error = error.message })
@@ -541,7 +597,15 @@ export class PixiPlayRenderer {
     const parentId = item.parent
     const parent = parentId == null ? this.app.stage : this.nodes.get(parentId)
     const host = parent?.__imageContent || parent || this.app.stage
-    if (root.parent !== host) host.addChild(root)
+    if (root.parent !== host) {
+      // Leaving a cached run means the run's texture is stale; cooldown keeps
+      // periodically-animating nodes from thrashing runs every cycle.
+      if (root.parent?.__runLayer && root.parent.__run) {
+        root.__layerExitFrame = this.__frameNo || 0
+        root.parent.__run.__rebuild = true
+      }
+      host.addChild(root)
+    }
     host.sortableChildren = true
     root.zIndex = -finite(item.z)
   }
@@ -556,10 +620,176 @@ export class PixiPlayRenderer {
       else root.disableRenderGroup?.()
       root.__group = group
     }
+    // Text re-rasterizes its canvas per change; on paced (skipped-render)
+    // polls that work would be thrown away by the next frame anyway. Defer
+    // the whole text update to the next real render and keep applying the
+    // cheap non-text visuals meanwhile.
+    if (this.__deferTexts && (item.kind === 'textbox' || item.kind === 'textwindow')) {
+      root.__sceneItem = item
+      root.__flat = false
+      ;(this.__pendingTexts ||= new Set()).add(root)
+      this.__markNodeChanged(root)
+      return
+    }
     this.updateNode(root, item, { nested: item.parent != null })
     this.attachNode(root, item)
     root.__sceneItem = item
     root.__flat = false
+    this.__markNodeChanged(root)
+  }
+
+  // --- static sibling-run texture caching ----------------------------------
+  // Software GL rasterizes every covered pixel on every repaint. Long-lived
+  // static siblings (decorative backgrounds) would re-cost their full area
+  // every frame, so consecutive settled siblings are captured once into a
+  // RenderTexture and replaced by a single proxy Sprite. Runs that keep
+  // changing (recapture every frame would outcost direct drawing) dissolve
+  // back to direct rendering automatically.
+
+  __markNodeChanged(root) {
+    if (!root) return
+    const frame = this.__frameNo || 0
+    root.__staticFrame = frame
+    // Propagate upward: any ancestor container of a changing node carries a
+    // contaminated subtree and must never sit inside a cached run itself.
+    for (let p = root.parent; p; p = p.parent) {
+      if (p.__runLayer && p.__run) p.__run.__dirty = true
+      p.__subtreeFrame = frame
+    }
+  }
+
+  __dissolveRun(run) {
+    const { layer, proxy, texture, host } = run
+    if (!host) return
+    for (const member of [...layer.children]) {
+      member.__layerExitFrame = this.__frameNo || 0
+      host.addChild(member)
+    }
+    proxy?.destroy()
+    texture?.destroy(true)
+    layer.destroy({ children: false })
+    const runs = host.__staticRuns
+    if (runs) runs.splice(runs.indexOf(run), 1)
+  }
+
+  __bakeRun(run) {
+    const { layer, proxy } = run
+    const bounds = layer.getLocalBounds()
+    if (!Number.isFinite(bounds.width) || !Number.isFinite(bounds.height) || bounds.width <= 0 || bounds.height <= 0) return
+    const res = this.app.renderer.resolution || 1
+    const w = Math.max(1, Math.ceil(bounds.width)), h = Math.max(1, Math.ceil(bounds.height))
+    if (!run.texture || run.texture.width !== w || run.texture.height !== h) {
+      run.texture?.destroy(true)
+      run.texture = RenderTexture.create({ width: w, height: h, resolution: res })
+      proxy.texture = run.texture
+    }
+    layer.position.set(-bounds.x, -bounds.y)
+    this.app.renderer.render({ container: layer, target: run.texture, clear: true })
+    layer.position.set(0, 0)
+    proxy.position.set(bounds.x, bounds.y)
+    proxy.visible = true
+  }
+
+  __regroupStatics() {
+    const hosts = [this.app.stage]
+    for (const root of this.nodes.values()) {
+      if (root.__imageContent) hosts.push(root.__imageContent)
+      else if (root.children.length) hosts.push(root)
+    }
+    const frame = this.__frameNo || 0
+    for (const host of hosts) {
+      const members = []
+      for (const child of host.children) {
+        if (child.__runProxy) continue
+        if (child.__sceneItem && child.parent === host) members.push(child)
+      }
+      if (!members.length && !host.__staticRuns?.length) continue
+      // Pixi's sortableChildren order: zIndex ascending, ties by insertion.
+      const position = new Map(host.children.map((c, i) => [c, i]))
+      members.sort((a, b) => a.zIndex - b.zIndex || position.get(a) - position.get(b))
+      // Dissolve runs that went hot: recapturing them every frame costs more
+      // than drawing their members directly. Heat = consecutive dirty frames.
+      for (const run of [...(host.__staticRuns || [])]) {
+        if (run.__dirty) { run.__dirty = false; run.__hot = (run.__hot || 0) + 1 } else run.__hot = 0
+        if (run.__hot >= 3) this.__dissolveRun(run)
+      }
+      const layered = new Set()
+      for (const run of host.__staticRuns || []) for (const m of run.layer.children) layered.add(m)
+      // Existing runs persist: a member that left (attach/remove) marks the
+      // run for a one-shot rebake instead of dissolving the whole run, and a
+      // long cooldown after leaving stops periodically-animating nodes from
+      // cycling runs at their animation period.
+      for (const run of [...(host.__staticRuns || [])]) {
+        if (!run.layer.children.length) { this.__dissolveRun(run); continue }
+        if (run.__rebuild) {
+          run.__rebuild = false
+          this.__bakeRun(run)
+        }
+      }
+      const settledIdx = []
+      for (let k = 0; k < members.length; k += 1) {
+        const m = members[k]
+        // Eligible only when the node AND its whole subtree have been still
+        // for the settle window (an ancestor of moving nodes would recache
+        // its run every frame — that churn once measured ~99 bakes/s). A
+        // node that just left a run waits far longer before rejoining.
+        const last = Math.max(m.__subtreeFrame ?? 0, m.__staticFrame ?? 0, m.__layerExitFrame ?? 0)
+        const settle = m.__layerExitFrame ? 60 : 8
+        if (!layered.has(m) && frame - last >= settle) settledIdx.push(k)
+      }
+      // maximal consecutive settled runs; a run only counts when both z
+      // neighbors (if any) have strictly different zIndex so grouping can
+      // never reorder equal-z siblings against their insertion order.
+      let i = 0
+      const desired = []
+      while (i < settledIdx.length) {
+        let j = i
+        while (j + 1 < settledIdx.length && settledIdx[j + 1] === settledIdx[j] + 1) j += 1
+        if (j - i + 1 >= 3) {
+          const base = settledIdx[i], last = settledIdx[j]
+          const prev = members[base - 1], next = members[last + 1]
+          const lo = members[base].zIndex, hi = members[last].zIndex
+          if (prev?.zIndex !== lo && next?.zIndex !== hi) desired.push(members.slice(base, last + 1))
+        }
+        i = j + 1
+      }
+      // absorb into an adjacent surviving run when possible (one rebake);
+      // otherwise create a new run. Never dissolve on partition drift.
+      const runs = host.__staticRuns ||= []
+      for (const run of desired) {
+        if (run.some(m => m.parent !== host)) continue // moved since scan; next frame
+        const lo = Math.min(...run.map(m => m.zIndex)), hi = Math.max(...run.map(m => m.zIndex))
+        const absorber = runs.find(r => {
+          const z = r.layer.children.map(m => m.zIndex)
+          const zMin = Math.min(lo, ...z), zMax = Math.max(hi, ...z)
+          // absorbing must not swallow interleaved non-member siblings
+          const blocking = members.some(m => m.zIndex >= zMin && m.zIndex <= zMax
+            && !run.includes(m) && !r.layer.children.includes(m))
+          return !blocking
+        })
+        if (absorber) {
+          for (const member of run) absorber.layer.addChild(member)
+          absorber.proxy.zIndex = Math.min(absorber.proxy.zIndex, lo)
+          this.__bakeRun(absorber)
+          continue
+        }
+        const layer = new Container()
+        layer.eventMode = 'none'
+        layer.sortableChildren = true
+        layer.__runLayer = true
+        const proxy = new Sprite()
+        proxy.__runProxy = true
+        proxy.eventMode = 'none'
+        proxy.visible = false
+        proxy.zIndex = lo
+        host.addChild(proxy)
+        for (const member of run) layer.addChild(member)
+        const entry = { layer, proxy, texture: null, host }
+        layer.__run = entry
+        runs.push(entry)
+        this.__bakeRun(entry)
+      }
+    }
   }
 
   updateViewportClip(root) {
@@ -592,6 +822,7 @@ export class PixiPlayRenderer {
   removeNode(id) {
     const root = this.nodes.get(id)
     if (!root) return
+    if (root.parent?.__runLayer) this.__dissolveRun(root.parent.__run)
     for (const child of [...root.children, ...(root.__imageContent?.children || [])]) {
       if (child.__runtimeId != null) child.parent?.removeChild(child)
     }
@@ -608,6 +839,10 @@ export class PixiPlayRenderer {
   }
 
   clearNodes() {
+    for (const host of [this.app?.stage, ...this.nodes.values()]) {
+      for (const run of [...((host?.__staticRuns) || [])]) this.__dissolveRun(run)
+      if (host?.__imageContent) for (const run of [...(host.__imageContent.__staticRuns || [])]) this.__dissolveRun(run)
+    }
     for (const id of [...this.nodes.keys()]) this.removeNode(id)
     this.pruneTextKeys()
   }
@@ -619,6 +854,7 @@ export class PixiPlayRenderer {
       this.app.render()
       return
     }
+    this.__frameNo = (this.__frameNo || 0) + 1
     if (scene.reset) this.clearNodes()
     for (const id of scene.removed || []) this.removeNode(id)
     const list = scene.reset ? scene.nodes : scene.changed
@@ -627,12 +863,37 @@ export class PixiPlayRenderer {
       if (!item || item.id === undefined || item.id === null) continue
       if (!this.nodes.has(item.id)) this.createNode(item, { group: item.group === true })
     }
+    // Skip the repaint when this scene delta changed nothing visible. The poll
+    // loop still drives applyScene every 33ms; static frames keep the previous
+    // canvas contents (the compositor stops re-rasterizing and rAF recovers).
+    // Under sustained stress the heartbeat stride paces canvas updates down
+    // (every k-th poll) so raster queues drain and the page keeps animating.
+    const mutated = scene.reset || (scene.removed || []).length > 0 || (list || []).length > 0 || !!this.__renderPending
+    const forceful = !!this.__renderPending
+    this.__renderPending = false
+    this.__renderTick = ((this.__renderTick || 0) + 1) % (this.__renderStride || 1)
+    const renderNow = mutated && (forceful || this.__renderTick === 0)
+    this.__deferTexts = !renderNow && !forceful
     for (let i = 0; i < (list || []).length; i += 1) this.upsertSceneNode(list[i])
     for (const root of this.nodes.values()) {
       if (root.__sceneItem?.clipToParent || root.__sceneItem?.clipPolygons?.length || root.__clipKey !== undefined) this.updateViewportClip(root)
     }
     this.pruneImageTextures()
-    this.app.render()
+    this.__regroupStatics()
+    if (renderNow && this.__pendingTexts?.size) {
+      for (const root of this.__pendingTexts) {
+        if (this.nodes.get(root.__runtimeId) !== root || !root.__sceneItem) continue
+        this.updateNode(root, root.__sceneItem, { nested: root.__sceneItem.parent != null })
+        this.attachNode(root, root.__sceneItem)
+      }
+      this.__pendingTexts.clear()
+    }
+    if (renderNow) {
+      this.app.render()
+      this.__lastRenderAt = performance.now()
+      this.__renderGapSpent = false
+      this.renderCount = (this.renderCount || 0) + 1
+    }
     this.pruneTextKeys()
   }
 
