@@ -282,6 +282,23 @@
         isActive: () => !closing,
         isInputActive: () => !workspace.classList.contains('hidden'),
       })
+      // Under sustained stress the renderer paces canvas repaints down; the
+      // snapshot poll follows (33ms -> 66ms) so fetch/JSON/apply work stops
+      // competing with the compositor for CPU, then restores when healthy.
+      if (play.setPollInterval) {
+        let fastPoll = true, calmSince = 0
+        setInterval(() => {
+          if (closing || !play.running) return
+          const stride = renderer.__renderStride || 1
+          if (stride >= 3) {
+            if (fastPoll) { fastPoll = false; play.setPollInterval(66) }
+            calmSince = 0
+          } else if (stride <= 1) {
+            calmSince = calmSince || Date.now()
+            if (!fastPoll && Date.now() - calmSince > 8000) { fastPoll = true; play.setPollInterval(33) }
+          }
+        }, 1000)
+      }
       play.bindInput(stage, { keysOn: window })
       $('keyInput').addEventListener('click', () => {
         play.setKeyInputEnabled(!play.keyInputEnabled)

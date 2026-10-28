@@ -162,6 +162,10 @@ export class PixiPlayRenderer {
       // canvas textures, so context-level MSAA is not worth its cost.
       antialias: false,
       backgroundAlpha: 0,
+      // Dirty-rect rendering repaints only the regions touched by changed
+      // nodes between frames; it relies on the drawing buffer surviving the
+      // compositor swap so untouched pixels stay valid.
+      preserveDrawingBuffer: true,
       preference: 'webgl',
       powerPreference: 'high-performance',
     })
@@ -169,6 +173,7 @@ export class PixiPlayRenderer {
     app.stage.eventMode = 'none'
     app.stage.sortableChildren = true
     this.app = app
+    this.__baseResolution = app.renderer.resolution || 1
     this.__startFrameHeartbeat()
   }
 
@@ -177,44 +182,177 @@ export class PixiPlayRenderer {
   // repaint per poll, queued raster work starves the compositor and rAF
   // collapses to ~1fps. The heartbeat lets applyScene pace itself: render
   // every k-th poll while frames are slow, drift back when they recover.
-  // The stride only stays high when a render itself visibly drags rAF (the
-  // gap right after a repaint stays wider than the median gap) — a machine
-  // that is merely busy must not punish the canvas frame rate for it.
-  __startFrameHeartbeat() {
-    let last = performance.now()
-    let adjustedAt = 0
-    const gaps = []
-    const tick = now => {
-      const dt = now - last
-      last = now
-      gaps.push(dt)
-      if (gaps.length > 90) gaps.shift()
-      // attribute the first rAF gap after a repaint submission to that repaint
-      if (this.__lastRenderAt != null && !this.__renderGapSpent) {
-        this.__lastPostRenderGap = dt
-        this.__renderGapSpent = true
-      }
-      if (now - adjustedAt > 700) {
-        adjustedAt = now
-        const sorted = [...gaps].sort((a, b) => a - b)
-        const median = sorted[Math.floor(sorted.length / 2)] || 16
-        this.__rafInterval = median
-        const stride = this.__renderStride || 1
-        // Throttle canvas repaints while the page frame rate is bad. Recovery
-        // is deliberately slow: after a collapse, a long healthy stretch is
-        // required before probing a higher canvas rate again, otherwise the
-        // page oscillates between slideshow and throttled modes.
-        if (median > 50 && stride < 8) {
-          this.__renderStride = stride + 1
-          this.__lastCollapseAt = now
-        } else if (median < 25 && stride > 1 && now - (this.__lastCollapseAt || 0) > 15000) {
-          this.__renderStride = stride - 1
-          this.__lastCollapseAt = now - 8000 // probe window: collapse re-locks quickly
+  // The controller runs on a timer, NOT inside the rAF callback: during a
+  // collapse rAF itself is starved, so an rAF-driven controller would freeze
+  // with a stale (healthy-looking) gap history and never throttle.
+  // --- dirty-rect rendering -----------------------------------------------
+  // Software GL pays for every rasterized pixel on every repaint; a scene
+  // whose static background dwarfs its moving elements must not re-rasterize
+  // the background each frame. Between renders we accumulate the world-space
+  // rectangles touched by changed nodes (old and new position); the repaint
+  // then scissored-renders only those regions, relying on
+  // preserveDrawingBuffer to keep the rest of the canvas intact.
+
+  __markDirtyRect(x, y, w, h) {
+    if (this.__dirtyFull) return
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) { this.__dirtyFull = true; return }
+    ;(this.__dirtyRects ||= []).push([x, y, w, h])
+    // Many small scattered rects (particle fields) are far cheaper to repaint
+    // individually — ~0.15ms CPU and a few hundred pixels each — than merged
+    // into a handful of giant boxes that cover the whole canvas.
+    if (this.__dirtyRects.length > 160) this.__dirtyFull = true
+  }
+
+  // The area a node occupied before this update; unknown history forces a
+  // full repaint rather than risking ghost pixels.
+  __markRootDirty(root) {
+    if (this.__dirtyFull) return
+    const b = root?.__wr
+    if (b) this.__markDirtyRect(b[0], b[1], b[2], b[3])
+    else this.__dirtyFull = true
+  }
+
+  __captureRootBounds(root) {
+    if (!root) return
+    if (root.visible === false) { root.__wr = null; return }
+    let b
+    try {
+      b = root.getBounds()
+    } catch {
+      // Headless hosts without a full DOM adapter cannot measure text bounds;
+      // fall back to full repaints there.
+      root.__wr = null
+      this.__dirtyFull = true
+      return
+    }
+    if (!Number.isFinite(b.x) || !Number.isFinite(b.y) || !(b.width > 0) || !(b.height > 0)) { root.__wr = null; return }
+    // Always record the bounds, even when a full repaint is already pending:
+    // the next frame needs the "previous position" even if this frame's rect
+    // was subsumed by the full flush.
+    root.__wr = [b.x, b.y, b.width, b.height]
+    this.__markDirtyRect(b.x, b.y, b.width, b.height)
+  }
+
+  __flushDirtyRender() {
+    const renderer = this.app.renderer
+    const gl = renderer?.gl
+    // Hosts and tests may provide a minimal app stub without a WebGL
+    // renderer; fall back to the plain full render there.
+    if (typeof renderer?.render !== 'function' || !gl) {
+      this.__dirtyRects = []
+      this.__dirtyFull = false
+      this.app.render()
+      return
+    }
+    const res = renderer.resolution || 1
+    const W = this.canvasWidth, H = this.canvasHeight
+    let rects = this.__dirtyFull ? [[0, 0, W, H]] : (this.__dirtyRects || [])
+    this.__dirtyRects = []
+    this.__dirtyFull = false
+    if (!rects.length) rects = [[0, 0, W, H]] // a requested render always paints
+    // Union-merge intersecting rectangles only while the list stays long;
+    // each merged box costs one extra render pass, so scattering wins over
+    // covering untouched pixels.
+    let merged = true
+    while (merged && rects.length > 48) {
+      merged = false
+      for (let i = 0; i < rects.length && !merged; i += 1) {
+        for (let j = i + 1; j < rects.length; j += 1) {
+          const [ax, ay, aw, ah] = rects[i], [bx, by, bw, bh] = rects[j]
+          if (ax <= bx + bw && bx <= ax + aw && ay <= by + bh && by <= ay + ah) {
+            const x = Math.min(ax, bx), y = Math.min(ay, by)
+            rects[i] = [x, y, Math.max(ax + aw, bx + bw) - x, Math.max(ay + ah, by + bh) - y]
+            rects.splice(j, 1)
+            merged = true
+            break
+          }
         }
       }
+    }
+    const total = rects.reduce((sum, [x, y, w, h]) => sum + w * h, 0)
+    if (rects.length === 1 && total >= W * H * 0.95) {
+      this.app.render()
+      return
+    }
+    gl.enable(gl.SCISSOR_TEST)
+    try {
+      const deviceW = Math.ceil(W * res), deviceH = Math.ceil(H * res)
+      for (const [x, y, w, h] of rects) {
+        const left = Math.max(0, Math.floor(x * res))
+        const right = Math.min(deviceW, Math.ceil((x + w) * res))
+        // GL scissor origin is the bottom-left corner; Pixi bounds are y-down.
+        const bottom = Math.max(0, Math.floor((H - y - h) * res))
+        const top = Math.min(deviceH, Math.ceil((H - y) * res))
+        const width = right - left, height = top - bottom
+        if (width <= 0 || height <= 0) continue
+        gl.scissor(left, bottom, width, height)
+        renderer.render({ container: this.app.stage, clear: true })
+      }
+    } finally {
+      gl.disable(gl.SCISSOR_TEST)
+    }
+  }
+
+  // Dynamic resolution: software GL raster cost scales with pixel count.
+  // Under sustained stress (even after render pacing) the backing resolution
+  // steps down so the canvas keeps a high frame rate with slightly softer
+  // pixels; a long healthy stretch restores full resolution.
+  __applyResolution(res) {
+    const next = Math.max(0.5, Math.min(this.__baseResolution || 1, res))
+    if (Math.abs((this.app.renderer.resolution || 1) - next) < 0.01) return false
+    this.app.renderer.resolution = next
+    const w = this.canvasWidth, h = this.canvasHeight
+    if (w && h) {
+      this.app.renderer.resize(w, h)
+      this.__renderPending = true
+      this.__dirtyFull = true
+    }
+    return true
+  }
+
+  __startFrameHeartbeat() {
+    let lastTickAt = performance.now()
+    const samples = [] // { at, dt } rAF gaps, kept to a short time window
+    const tick = now => {
+      samples.push({ at: now, dt: now - lastTickAt })
+      lastTickAt = now
       if (!this.disposed) requestAnimationFrame(tick)
     }
     requestAnimationFrame(tick)
+    const adjust = () => {
+      if (this.disposed) { clearInterval(timer); return }
+      const now = performance.now()
+      const sinceTick = now - lastTickAt
+      while (samples.length && now - samples[0].at > 5000) samples.shift()
+      const sorted = samples.map(s => s.dt).sort((a, b) => a - b)
+      const median = sorted.length ? sorted[Math.floor(sorted.length / 2)] : 1000
+      this.__rafInterval = median
+      const stride = this.__renderStride || 1
+      const collapsed = sinceTick > 1000 || median > 65
+      // Goal ladder: pace first (stride up to 4), then trade pixels for
+      // frames (resolution down). Once stable, probe back toward the best
+      // quality one step at a time; a probe that collapses re-locks the
+      // previous level and waits out the cooldown.
+      if (collapsed) {
+        this.__lastCollapseAt = now
+        if (stride < 4) this.__renderStride = stride + 1
+        else if ((this.app.renderer.resolution || 1) > 0.51) {
+          const res = this.app.renderer.resolution || 1
+          if (this.__applyResolution(res <= 0.75 ? 0.5 : 0.75)) this.__renderStride = 2
+        }
+      } else if (now - (this.__lastCollapseAt || 0) > 5000) {
+        if (stride > 1) this.__renderStride = stride - 1
+        else if ((this.app.renderer.resolution || 1) < (this.__baseResolution || 1) - 0.01
+          && median < 22 && now - (this.__lastCollapseAt || 0) > 20000) {
+          // Sharpness comes back only after a long, genuinely healthy stretch
+          // at full canvas rate — probing resolution up too soon just
+          // re-collapses the page.
+          const res = this.app.renderer.resolution || 1
+          if (this.__applyResolution(res < 0.75 ? 0.75 : this.__baseResolution || 1)) this.__lastCollapseAt = now
+        }
+      }
+    }
+    const timer = setInterval(adjust, 1000)
   }
 
   resize(width, height) {
@@ -227,6 +365,7 @@ export class PixiPlayRenderer {
     // A WebGL resize drops the drawing buffer contents; the next applyScene
     // must repaint even when the scene itself did not change.
     this.__renderPending = true
+    this.__dirtyFull = true
   }
 
   createNode(item, { group = false } = {}) {
@@ -620,22 +759,12 @@ export class PixiPlayRenderer {
       else root.disableRenderGroup?.()
       root.__group = group
     }
-    // Text re-rasterizes its canvas per change; on paced (skipped-render)
-    // polls that work would be thrown away by the next frame anyway. Defer
-    // the whole text update to the next real render and keep applying the
-    // cheap non-text visuals meanwhile.
-    if (this.__deferTexts && (item.kind === 'textbox' || item.kind === 'textwindow')) {
-      root.__sceneItem = item
-      root.__flat = false
-      ;(this.__pendingTexts ||= new Set()).add(root)
-      this.__markNodeChanged(root)
-      return
-    }
     this.updateNode(root, item, { nested: item.parent != null })
     this.attachNode(root, item)
     root.__sceneItem = item
     root.__flat = false
     this.__markNodeChanged(root)
+    this.__captureRootBounds(root)
   }
 
   // --- static sibling-run texture caching ----------------------------------
@@ -661,6 +790,7 @@ export class PixiPlayRenderer {
   __dissolveRun(run) {
     const { layer, proxy, texture, host } = run
     if (!host) return
+    this.__dirtyFull = true
     for (const member of [...layer.children]) {
       member.__layerExitFrame = this.__frameNo || 0
       host.addChild(member)
@@ -675,6 +805,7 @@ export class PixiPlayRenderer {
   __bakeRun(run) {
     const { layer, proxy } = run
     const bounds = layer.getLocalBounds()
+    this.__dirtyFull = true
     if (!Number.isFinite(bounds.width) || !Number.isFinite(bounds.height) || bounds.width <= 0 || bounds.height <= 0) return
     const res = this.app.renderer.resolution || 1
     const w = Math.max(1, Math.ceil(bounds.width)), h = Math.max(1, Math.ceil(bounds.height))
@@ -822,6 +953,7 @@ export class PixiPlayRenderer {
   removeNode(id) {
     const root = this.nodes.get(id)
     if (!root) return
+    this.__markRootDirty(root)
     if (root.parent?.__runLayer) this.__dissolveRun(root.parent.__run)
     for (const child of [...root.children, ...(root.__imageContent?.children || [])]) {
       if (child.__runtimeId != null) child.parent?.removeChild(child)
@@ -855,7 +987,10 @@ export class PixiPlayRenderer {
       return
     }
     this.__frameNo = (this.__frameNo || 0) + 1
-    if (scene.reset) this.clearNodes()
+    if (scene.reset) {
+      this.clearNodes()
+      this.__dirtyFull = true
+    }
     for (const id of scene.removed || []) this.removeNode(id)
     const list = scene.reset ? scene.nodes : scene.changed
     for (let i = 0; i < (list || []).length; i += 1) {
@@ -873,25 +1008,14 @@ export class PixiPlayRenderer {
     this.__renderPending = false
     this.__renderTick = ((this.__renderTick || 0) + 1) % (this.__renderStride || 1)
     const renderNow = mutated && (forceful || this.__renderTick === 0)
-    this.__deferTexts = !renderNow && !forceful
     for (let i = 0; i < (list || []).length; i += 1) this.upsertSceneNode(list[i])
     for (const root of this.nodes.values()) {
       if (root.__sceneItem?.clipToParent || root.__sceneItem?.clipPolygons?.length || root.__clipKey !== undefined) this.updateViewportClip(root)
     }
     this.pruneImageTextures()
     this.__regroupStatics()
-    if (renderNow && this.__pendingTexts?.size) {
-      for (const root of this.__pendingTexts) {
-        if (this.nodes.get(root.__runtimeId) !== root || !root.__sceneItem) continue
-        this.updateNode(root, root.__sceneItem, { nested: root.__sceneItem.parent != null })
-        this.attachNode(root, root.__sceneItem)
-      }
-      this.__pendingTexts.clear()
-    }
     if (renderNow) {
-      this.app.render()
-      this.__lastRenderAt = performance.now()
-      this.__renderGapSpent = false
+      this.__flushDirtyRender()
       this.renderCount = (this.renderCount || 0) + 1
     }
     this.pruneTextKeys()

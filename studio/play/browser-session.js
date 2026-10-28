@@ -27,6 +27,7 @@ export function createPlaySession({ renderer, api, onSnapshot, onStatus, onError
   let polling = false
   let timer = null
   let pollSoonTimer = null
+  let pollInterval = PLAY_POLL_INTERVAL_MS
   let sceneRev = 0
   let moveTimer = null
   let lastMove = null
@@ -94,7 +95,17 @@ export function createPlaySession({ renderer, api, onSnapshot, onStatus, onError
 
   function startPolling() {
     if (timer) return
-    timer = setInterval(() => { void poll() }, PLAY_POLL_INTERVAL_MS)
+    timer = setInterval(() => { void poll() }, pollInterval)
+  }
+
+  function setPollInterval(ms) {
+    const next = Math.max(16, Math.round(ms))
+    if (next === pollInterval) return
+    pollInterval = next
+    if (timer) {
+      clearInterval(timer)
+      timer = setInterval(() => { void poll() }, pollInterval)
+    }
   }
 
   function stopPolling() {
@@ -390,6 +401,7 @@ export function createPlaySession({ renderer, api, onSnapshot, onStatus, onError
     pollSoon,
     startPolling,
     stopPolling,
+    setPollInterval,
     reset,
     act,
     start,
