@@ -174,6 +174,18 @@ export class PixiPlayRenderer {
     app.stage.sortableChildren = true
     this.app = app
     this.__baseResolution = app.renderer.resolution || 1
+    // Software-GL detection gates the resolution ladder: resizing the GL
+    // backing buffer is a mitigation for CPU rasterizers, and on some
+    // hardware ANGLE/driver combinations (observed: Intel Vulkan) it is the
+    // prime suspect for GPU-process crashes — hardware never needs it.
+    try {
+      const gl = app.renderer?.gl
+      const ext = gl?.getExtension?.('WEBGL_debug_renderer_info')
+      const name = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : ''
+      this.__softwareGL = /SwiftShader|llvmpipe|softpipe/i.test(name)
+    } catch {
+      this.__softwareGL = false // unprobeable: never risk the resize
+    }
     this.__startFrameHeartbeat()
   }
 
@@ -352,13 +364,13 @@ export class PixiPlayRenderer {
       if (collapsed) {
         this.__lastCollapseAt = now
         if (stride < 4) this.__renderStride = stride + 1
-        else if ((this.app.renderer.resolution || 1) > 0.51) {
+        else if (this.__softwareGL && (this.app.renderer.resolution || 1) > 0.51) {
           const res = this.app.renderer.resolution || 1
           if (this.__applyResolution(res <= 0.75 ? 0.5 : 0.75)) this.__renderStride = 2
         }
       } else if (now - (this.__lastCollapseAt || 0) > 5000) {
         if (stride > 1) this.__renderStride = stride - 1
-        else if ((this.app.renderer.resolution || 1) < (this.__baseResolution || 1) - 0.01
+        else if (this.__softwareGL && (this.app.renderer.resolution || 1) < (this.__baseResolution || 1) - 0.01
           && median < 22 && now - (this.__lastCollapseAt || 0) > 20000) {
           // Sharpness comes back only after a long, genuinely healthy stretch
           // at full canvas rate — probing resolution up too soon just
@@ -1025,14 +1037,16 @@ export class PixiPlayRenderer {
     if (scene.reset) {
       this.clearNodes()
       this.__dirtyFull = true
-      // Huge scenes cost seconds for the very first full raster under load;
-      // start them at a reduced backing resolution so the first paint lands
-      // fast, and let the adaptive ladder restore sharpness once healthy.
+      // Huge scenes cost seconds for the very first full raster under a CPU
+      // rasterizer; start them at a reduced backing resolution so the first
+      // paint lands fast, and let the adaptive ladder restore sharpness once
+      // healthy. Hardware GL paints huge scenes in milliseconds — never
+      // trade sharpness there.
       if (!this.__startResolutionChosen && scene.nodes?.length) {
         this.__startResolutionChosen = true
         let area = 0
         for (const node of scene.nodes) area += (node.sourceWidth || 0) * (node.sourceHeight || 0)
-        if (area > 12000000 && (this.__baseResolution || 1) > 0.75) this.__pendingResolution = 0.75
+        if (this.__softwareGL && area > 12000000 && (this.__baseResolution || 1) > 0.75) this.__pendingResolution = 0.75
       }
     }
     for (const id of scene.removed || []) this.removeNode(id)
