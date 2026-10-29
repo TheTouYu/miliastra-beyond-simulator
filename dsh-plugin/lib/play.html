@@ -57,6 +57,21 @@
       const renderer = new PixiPlayRenderer(cv, { fontReady: loadBrowserFont() })
       // Exposed for embedding hosts and health checks (frame pacing state).
       window.__qxqyPlayRenderer = renderer
+      // Software-GL detection: when the browser hands WebGL a CPU rasterizer
+      // (SwiftShader & friends) the play page loses the GPU for free. Tell
+      // the user, with the switch that fixes it on dual-GPU machines.
+      renderer.ready.then(() => {
+        try {
+          const gl = cv.getContext('webgl2') || cv.getContext('webgl')
+          if (!gl) return
+          const ext = gl.getExtension('WEBGL_debug_renderer_info')
+          const name = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : ''
+          if (/SwiftShader|llvmpipe|softpipe/i.test(name)) {
+            window.__qxqySoftGL = true
+            console.warn('[qxqy] WebGL 正在软件渲染（' + name.slice(0, 60) + '…）。chrome://flags 搜索 ANGLE 选择 Vulkan 并重启浏览器，可启用硬件加速大幅提升帧率。')
+          }
+        } catch { /* context probe is best-effort */ }
+      }).catch(() => {})
       const shell = $('shell')
       const workspace = $('workspace')
       const logView = $('logView')
@@ -246,7 +261,7 @@
         syncPlayerSelects(next)
         setText($('resolution'), next.canvasWidth + '×' + next.canvasHeight)
         const viewLabel = next.playerCount > 1 ? (t(' · 玩家') + (next.viewPlayerIndex || 1)) : ''
-        setText($('stageLabel'), next.canvasWidth + '×' + next.canvasHeight + viewLabel + t(' · 点击输入'))
+        setText($('stageLabel'), next.canvasWidth + '×' + next.canvasHeight + viewLabel + t(' · 点击输入') + (window.__qxqySoftGL ? t(' · 软件渲染') : ''))
         applyStatus(next)
         $('stop').disabled = false
         $('restart').classList.add('hidden')
