@@ -53,6 +53,9 @@ function makeQuery(snap) {
     control(name) {
       const node = findControl(snap.tree, { name: String(name) })
       if (!node) return null
+      // 2026-11-02：补齐引擎真值字段。此前只暴露 9 个标量，**读不到 imageColor 等**——
+      // 于是 `x.imageColor ~= EMPTY` 恒为 true（nil ≠ 数字），用例变成"有没有 bug 都绿"的假绿。
+      // tests/75 就是这么写出来的，靠变异测试才发现。
       return {
         id: node.id,
         name: node.name,
@@ -62,6 +65,18 @@ function makeQuery(snap) {
         pressed: node.pressed,
         text: node.text,
         interactable: node.interactable,
+        // 引擎真值（tree 节点上本来就有的平铺字段）
+        imageColor: node.imageColor,
+        imageId: node.imageId,
+        imageSource: node.imageSource,
+        primitive: node.primitive,
+        anchoredPositionX: node.anchoredPositionX,
+        anchoredPositionY: node.anchoredPositionY,
+        sizeDeltaX: node.sizeDeltaX,
+        sizeDeltaY: node.sizeDeltaY,
+        fontSize: node.fontSize,
+        fontColor: node.fontColor,
+        textLayout: node.textLayout,
       }
     },
     signals(direction) {
@@ -121,8 +136,16 @@ function evalJsonAssert(assert, snap) {
 function evalLuaAssert(source, snap) {
   const rt = createRuntime()
   try {
-    rt.evalQueryScript(source, makeQuery(snap))
-    return { ok: true, actual: true }
+    // 返回值不再丢弃：lua 断言**既可以用 assert() 抛错表达失败，也可以 return false / nil**。
+    // 2026-11-01 实证：只认抛错时，`return false` 会静默通过 —— 我据此写出过一条"变异后依然绿"
+    // 的假绿用例（tests/75），排查花了两轮。这里把返回值透出来，并让 false/nil 算失败。
+    const ret = rt.evalQueryScript(source, makeQuery(snap))
+    if (ret === false || ret === null) {
+      return { ok: false, actual: ret === null ? 'nil' : false,
+        message: 'lua 断言返回了 ' + (ret === null ? 'nil' : 'false') + '（未抛错但判定为失败）' }
+    }
+    // 字符串返回值当作诊断信息透出（便于失败时直接看到读数，而不是只看到 ok:false）
+    return { ok: true, actual: ret === undefined ? true : ret }
   } catch (err) {
     return { ok: false, message: err?.message || String(err) }
   } finally {

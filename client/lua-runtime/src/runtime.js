@@ -1325,7 +1325,7 @@ export class LuaRuntime {
     }
   }
 
-  runChunk(L, source, name) {
+  runChunk(L, source, name, nresults = 0) {
     const src = String(source).replace(/^\uFEFF/, '')
     const buf = to_luastring(src)
     const status = lauxlib.luaL_loadbuffer(L, buf, buf.length, sl(`@${name}`))
@@ -1334,7 +1334,11 @@ export class LuaRuntime {
       lua.lua_pop(L, 1)
       throw new Error(msg)
     }
-    const call = lua.lua_pcall(L, 0, 0, 0)
+    // nresults 默认 0 = 丢弃返回值，保持装载脚本的旧栈语义（脚本 `return x` 不会把值永久留在栈上）。
+    // 2026-11-02：断言通道必须读返回值 ⇒ evalQueryScript 显式传 LUA_MULTRET。
+    // 此前写死 0 ⇒ **返回值被 Lua 直接丢弃**，栈上无值可读 ⇒ `return false` 这类表达
+    // 永远无法被断言层看到（假绿的真正根因，比 assert.js 那层更底层）。
+    const call = lua.lua_pcall(L, 0, nresults, 0)
     if (call !== LUA_OK) {
       const msg = luaString(L, -1) || `lua_pcall status ${call}`
       lua.lua_pop(L, 1)
@@ -1564,8 +1568,27 @@ export class LuaRuntime {
       return 1
     })
     lua.lua_setglobal(L, sl('query'))
-    this.runChunk(L, source, 'autotest-assert')
-    return true
+    // 每次执行前把栈恢复到干净状态：上一次的返回值会留在栈上，
+    // 否则 base 逐次递增、越读越偏（实测第二次 `return false` 读到的是上一次的 true）。
+    if (lua.lua_gettop(L) > 0) lua.lua_settop(L, 0)
+    const base = lua.lua_gettop(L)
+    this.runChunk(L, source, 'autotest-assert', lua.LUA_MULTRET)
+    // 返回值透出：lua 断言可 `return false/nil` 表达失败，`return '读数...'` 把诊断信息带出来。
+    // 2026-11-02：此前恒 `return true`，任何 return 表达式都被丢弃 —— 与 assert.js 那边的修复配套。
+    // 只取**第一个**返回值：多返回值时栈顶是最后一个，读 -1 会拿到错的那个
+    // （实测 `return true` 曾被读成 false）。用执行前的栈基点 +1 定位第一个结果。
+    // 没有 return（栈上无槽位）视为通过；`return nil` 是显式失败（assert.js 按 null 判失败）。
+    let out
+    try {
+      const first = base + 1
+      if (lua.lua_isnone(L, first)) out = undefined
+      else if (lua.lua_isnil(L, first)) out = null
+      else if (lua.lua_isboolean(L, first)) out = !!lua.lua_toboolean(L, first)
+      else if (lua.lua_isnumber(L, first)) out = lua.lua_tonumber(L, first)
+      else if (lua.lua_isstring(L, first)) out = lua.lua_tojsstring(L, first)
+      else out = undefined
+    } catch { out = undefined } finally { lua.lua_settop(L, base) }
+    return out === undefined ? true : out
   }
 
   destroy() {

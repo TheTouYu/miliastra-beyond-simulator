@@ -268,6 +268,37 @@ test('queue shorthand and unknown assert kinds are rejected instead of silently 
   assert.equal(judged.ok, true)
 })
 
+test('lua asserts judge on the returned value: false/nil fail, truthy and diagnostics pass', () => {
+  const snap = { tree: [], logs: [], signals: [], serverLogs: [], vars: {}, serverVars: {} }
+  assert.equal(evaluateAssert({ kind: 'lua', source: 'return true' }, snap).ok, true)
+  assert.equal(evaluateAssert({ kind: 'lua', source: 'local a = 1' }, snap).ok, true, 'chunk without return passes')
+  const failed = evaluateAssert({ kind: 'lua', source: 'return false' }, snap)
+  assert.equal(failed.ok, false, 'return false must not pass silently')
+  assert.equal(failed.actual, false)
+  assert.equal(evaluateAssert({ kind: 'lua', source: 'return nil' }, snap).ok, false, 'return nil must not pass silently')
+  assert.equal(evaluateAssert({ kind: 'lua', source: 'return true, 1' }, snap).ok, true, 'first result decides, not the stack top')
+  const reading = evaluateAssert({ kind: 'lua', source: 'return "requiredHeight=62.3"' }, snap)
+  assert.equal(reading.ok, true)
+  assert.equal(reading.actual, 'requiredHeight=62.3', 'diagnostic return is surfaced as actual')
+  assert.equal(evaluateAssert({ kind: 'lua', source: 'error("boom")' }, snap).ok, false)
+})
+
+test('lua query.control exposes engine fields so value assertions cannot be vacuously true', () => {
+  const snap = {
+    tree: [{ id: 1, name: '色块', kind: 'image', imageColor: -197121, imageId: 100001, sizeDeltaX: 10, sizeDeltaY: 10, children: [] }],
+    logs: [], signals: [], serverLogs: [], vars: {}, serverVars: {},
+  }
+  const read = `
+local c = query.control("色块")
+if c == nil then error("missing control") end
+if c.imageColor == nil then error("assert layer is missing imageColor") end
+`
+  const pass = evaluateAssert({ kind: 'lua', source: `${read} return c.imageColor == -197121` }, snap)
+  assert.equal(pass.ok, true, pass.message)
+  const fail = evaluateAssert({ kind: 'lua', source: `${read} return c.imageColor == -197122` }, snap)
+  assert.equal(fail.ok, false, 'a different colour must turn the assertion red')
+})
+
 test('control asserts read nested play-tree fields imported from the engine (textLayout.fits)', () => {
   const studio = createStudio()
   studio.patch({ op: 'add', kind: 'textbox', parentId: 'n1', name: '裁剪探针' })
