@@ -267,3 +267,25 @@ test('queue shorthand and unknown assert kinds are rejected instead of silently 
   const judged = evaluateAssert({ kind: 'log', contains: 'hit' }, { logs: [{ level: 'info', text: 'hit', time: 0 }] })
   assert.equal(judged.ok, true)
 })
+
+test('control asserts read nested play-tree fields imported from the engine (textLayout.fits)', () => {
+  const studio = createStudio()
+  studio.patch({ op: 'add', kind: 'textbox', parentId: 'n1', name: '裁剪探针' })
+  const id = studio.get().selectedId
+  studio.patch({ op: 'set', id, key: 'text', value: '一行二十号字' })
+  studio.patch({ op: 'set', id, key: 'fontSize', value: 22 })
+  studio.patch({ op: 'set', id, key: 'height', value: 20 })
+  const play = studio.playStart({ inspect: true })
+  try {
+    const node = play.tree[0].children.find((child) => child.name === '裁剪探针')
+    assert.equal(typeof node.textLayout.requiredHeight, 'number', 'play tree carries the engine text layout')
+    const clipped = evaluateAssert({ kind: 'control', name: '裁剪探针', field: 'textLayout.fits', equals: false }, play)
+    assert.equal(clipped.ok, true)
+    assert.equal(clipped.actual, false)
+    const wrong = evaluateAssert({ kind: 'control', name: '裁剪探针', field: 'textLayout.fits', equals: true }, play)
+    assert.equal(wrong.ok, false, 'engine truth must be able to fail the assertion')
+    assert.equal(wrong.actual, false)
+  } finally {
+    studio.playStop()
+  }
+})

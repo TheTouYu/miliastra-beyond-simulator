@@ -23,6 +23,11 @@ function findControl(tree, { id, name }) {
 
 function readField(control, field) {
   if (!control) return undefined
+  // 点号路径：让断言能读到嵌套字段，例如 play 树的 'textLayout.fits'
+  // （文字拟合、富文本行数这类"引擎内部判定"是嵌套对象，没有路径就永远断言不到）
+  if (typeof field === 'string' && field.includes('.')) {
+    return field.split('.').reduce((o, k) => (o == null ? undefined : o[k]), control)
+  }
   if (Object.prototype.hasOwnProperty.call(control, field)) return control[field]
   if (control.box && Object.prototype.hasOwnProperty.call(control.box, field)) return control.box[field]
   return undefined

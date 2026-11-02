@@ -123,6 +123,18 @@ export function controlSnapshot(control, boxes) {
     localRotationZ: control.localRotationZ,
     text: control.kind === 'textbox' || control.kind === 'textwindow' ? (control.text ?? '') : null,
     fontSize: control.kind === 'textbox' || control.kind === 'textwindow' ? control.fontSize : null,
+    // 引擎自己算的文字拟合判定（fits / requiredHeight / visibleLineCount）：
+    // 以前只在编辑器快照里算、play 树不带 ⇒ 用例无法断言"字被裁"（真机表现是整条不画）。
+    // 2026-10-31 挂到 play 树：control 断言用 field="textLayout.fits" 即可读。
+    // 防御：任何异常都不能让整份快照挂掉（这条通道被 71 个用例共享）
+    textLayout: (() => {
+      if (control.kind !== 'textbox' && control.kind !== 'textwindow') return null
+      try {
+        return textLayout(control, box?.width ?? control.sizeDeltaX, box?.height ?? control.sizeDeltaY)
+      } catch {
+        return null
+      }
+    })(),
     adaptiveFontSize: control.kind === 'textbox' || control.kind === 'textwindow' ? control.adaptiveFontSize === true : null,
     minimumFontSize: control.kind === 'textbox' || control.kind === 'textwindow' ? control.minimumFontSize : null,
     fontColor: control.kind === 'textbox' || control.kind === 'textwindow' ? control.fontColor : null,
