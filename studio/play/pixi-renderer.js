@@ -830,8 +830,23 @@ export class PixiPlayRenderer {
     if (runs) runs.splice(runs.indexOf(run), 1)
   }
 
+  // Text members are never baked into a static run. A text control renders
+  // through a mask child; once its run is baked, a colour/patch update that
+  // touches a neighbouring member (hover recolour of a pill) leaves the baked
+  // proxy painted over the label and the glyphs disappear from the screen
+  // while the scene still reports them visible. Dissolving the run restores
+  // them, so the cheapest correct policy is: text draws itself, images bake.
+  __bakeableRun(members) {
+    for (const m of members) {
+      const kind = m.__sceneItem?.kind
+      if (kind === 'textbox' || kind === 'textwindow') return false
+    }
+    return true
+  }
+
   __bakeRun(run) {
     const { layer, proxy } = run
+    if (!this.__bakeableRun(layer.children)) return false
     const bounds = layer.getLocalBounds()
     this.__dirtyFull = true
     if (!Number.isFinite(bounds.width) || !Number.isFinite(bounds.height) || bounds.width <= 0 || bounds.height <= 0) return false
@@ -911,11 +926,20 @@ export class PixiPlayRenderer {
       while (i < settledIdx.length) {
         let j = i
         while (j + 1 < settledIdx.length && settledIdx[j + 1] === settledIdx[j] + 1) j += 1
-        if (j - i + 1 >= 3) {
-          const base = settledIdx[i], last = settledIdx[j]
-          const prev = members[base - 1], next = members[last + 1]
-          const lo = members[base].zIndex, hi = members[last].zIndex
-          if (prev?.zIndex !== lo && next?.zIndex !== hi) desired.push(members.slice(base, last + 1))
+        // Text members split the block instead of poisoning it: the images
+        // around a label still bake, the label draws itself (see __bakeableRun).
+        let segStart = i
+        for (let k = i; k <= j + 1; k += 1) {
+          const text = k <= j && !this.__bakeableRun([members[settledIdx[k]]])
+          if (k !== j + 1 && !text) continue
+          const segEnd = k - 1
+          if (segEnd - segStart + 1 >= 3) {
+            const base = settledIdx[segStart], last = settledIdx[segEnd]
+            const prev = members[base - 1], next = members[last + 1]
+            const lo = members[base].zIndex, hi = members[last].zIndex
+            if (prev?.zIndex !== lo && next?.zIndex !== hi) desired.push(members.slice(base, last + 1))
+          }
+          segStart = k + 1
         }
         i = j + 1
       }
@@ -925,6 +949,7 @@ export class PixiPlayRenderer {
       const res = this.app.renderer.resolution || 1
       for (const run of desired) {
         if (run.some(m => m.parent !== host)) continue // moved since scan; next frame
+        if (!this.__bakeableRun(run)) continue // text members: drawn directly (see __bakeableRun)
         // Pre-check the union bounds: a run covering more than the bake cap
         // (see __bakeRun) is skipped outright instead of forming and being
         // torn down again every cooldown period.
