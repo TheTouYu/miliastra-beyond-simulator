@@ -174,17 +174,22 @@ export class PixiPlayRenderer {
     app.stage.sortableChildren = true
     this.app = app
     this.__baseResolution = app.renderer.resolution || 1
-    // Software-GL detection gates the resolution ladder: resizing the GL
-    // backing buffer is a mitigation for CPU rasterizers, and on some
-    // hardware ANGLE/driver combinations (observed: Intel Vulkan) it is the
-    // prime suspect for GPU-process crashes — hardware never needs it.
+    // The resolution ladder used to be software-GL-only. Since 2026-11-08
+    // hardware GL runs it too: big canvases hit a compositor throughput
+    // wall (~22fps at 2400x1350 on both Intel GLES and NVIDIA Vulkan with
+    // an idle main thread), and shrinking the backing store is the only
+    // lever that moves it. One combo stays excluded: on ANGLE/Vulkan+Intel
+    // a backing resize was the prime suspect for GPU-process crashes, so
+    // that pair keeps the old behaviour (full resolution, never resized).
     try {
       const gl = app.renderer?.gl
       const ext = gl?.getExtension?.('WEBGL_debug_renderer_info')
       const name = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : ''
       this.__softwareGL = /SwiftShader|llvmpipe|softpipe/i.test(name)
+      this.__resizeUnsafeGL = !this.__softwareGL && /vulkan/i.test(name) && /intel/i.test(name)
     } catch {
       this.__softwareGL = false // unprobeable: never risk the resize
+      this.__resizeUnsafeGL = false
     }
     this.__startFrameHeartbeat()
   }
@@ -356,27 +361,37 @@ export class PixiPlayRenderer {
       const median = sorted.length ? sorted[Math.floor(sorted.length / 2)] : 1000
       this.__rafInterval = median
       const stride = this.__renderStride || 1
-      const collapsed = sinceTick > 1000 || median > 65
+      // Hardware GL hits a compositor throughput wall too (measured
+      // 2026-11-08: a 2400x1350 canvas caps at ~22fps on both Intel GLES and
+      // NVIDIA Vulkan with the main thread idle — rAF is starved by the
+      // compositor, not by raster work). That wall just surfaces at a higher
+      // fps than software rastering, so collapse kicks in earlier on
+      // hardware, and pacing (stride) is skipped there: fewer repaints do
+      // not reduce compositor work, they only drop visible updates.
+      const collapsed = sinceTick > 1000 || median > (this.__softwareGL ? 65 : 40)
       // Goal ladder: pace first (stride up to 4), then trade pixels for
       // frames (resolution down). Once stable, probe back toward the best
       // quality one step at a time; a probe that collapses re-locks the
       // previous level and waits out the cooldown.
       if (collapsed) {
         this.__lastCollapseAt = now
-        if (stride < 4) this.__renderStride = stride + 1
-        else if (this.__softwareGL && (this.app.renderer.resolution || 1) > 0.51) {
+        if (this.__softwareGL && stride < 4) this.__renderStride = stride + 1
+        else if (!this.__resizeUnsafeGL && (this.app.renderer.resolution || 1) > 0.51) {
           const res = this.app.renderer.resolution || 1
-          if (this.__applyResolution(res <= 0.75 ? 0.5 : 0.75)) this.__renderStride = 2
+          if (this.__applyResolution(res <= 0.75 ? 0.5 : 0.75) && this.__softwareGL) this.__renderStride = 2
         }
       } else if (now - (this.__lastCollapseAt || 0) > 5000) {
         if (stride > 1) this.__renderStride = stride - 1
-        else if (this.__softwareGL && (this.app.renderer.resolution || 1) < (this.__baseResolution || 1) - 0.01
+        else if ((this.app.renderer.resolution || 1) < (this.__baseResolution || 1) - 0.01
           && median < 22 && now - (this.__lastCollapseAt || 0) > 20000) {
           // Sharpness comes back only after a long, genuinely healthy stretch
           // at full canvas rate — probing resolution up too soon just
-          // re-collapses the page.
+          // re-collapses the page. Probe up one rung at a time (0.5 → 0.75
+          // → 1 → base): on the compositor wall each rung is a real fps
+          // tier, and a failed probe re-locks the previous rung instead of
+          // oscillating between base and the floor.
           const res = this.app.renderer.resolution || 1
-          if (this.__applyResolution(res < 0.75 ? 0.75 : this.__baseResolution || 1)) this.__lastCollapseAt = now
+          if (this.__applyResolution(res < 0.71 ? 0.75 : res < 0.95 ? 1 : this.__baseResolution || 1)) this.__lastCollapseAt = now
         }
       }
     }
@@ -1065,8 +1080,10 @@ export class PixiPlayRenderer {
       // Huge scenes cost seconds for the very first full raster under a CPU
       // rasterizer; start them at a reduced backing resolution so the first
       // paint lands fast, and let the adaptive ladder restore sharpness once
-      // healthy. Hardware GL paints huge scenes in milliseconds — never
-      // trade sharpness there.
+      // healthy. Hardware GL keeps full resolution at the start (first
+      // paint is fast there) — if the compositor wall then starves rAF,
+      // the heartbeat ladder measured 2026-11-08 steps resolution down
+      // within seconds.
       if (!this.__startResolutionChosen && scene.nodes?.length) {
         this.__startResolutionChosen = true
         let area = 0
