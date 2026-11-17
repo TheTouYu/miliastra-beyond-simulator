@@ -1011,6 +1011,7 @@ export function createStudio(seed, options = {}) {
       playerCount: playPlayerCount,
       viewPlayerIndex: playViewPlayerIndex,
       language: options.language || '',
+      templateRenumber: options.templateRenumber || 0,
     })
     return playGet(options)
   }

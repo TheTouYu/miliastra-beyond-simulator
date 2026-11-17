@@ -186,7 +186,7 @@ function emptyPlayerView() {
   }
 }
 
-function createPlayerRuntime(compiled, templateBundle, scripts, language) {
+function createPlayerRuntime(compiled, templateBundle, scripts, language, templateRenumber = 0) {
   const rt = createRuntime({
     canvasWidth: compiled.canvasWidth,
     canvasHeight: compiled.canvasHeight,
@@ -197,7 +197,7 @@ function createPlayerRuntime(compiled, templateBundle, scripts, language) {
   })
   for (const template of [...(compiled.templates || []), ...(templateBundle?.templates || [])]) {
     if (Number.isSafeInteger(template.prefabIndex) && template.prefabIndex > 0) {
-      rt.registerTemplate(template.prefabIndex, template)
+      rt.registerTemplate(template.prefabIndex + templateRenumber, template)
     }
   }
   for (const script of scripts) {
@@ -229,7 +229,12 @@ function bindCurrentView(session) {
   }
 }
 
-export function startPlay(project, { templatesProject = null, scripts = [], sceneScripts = null, templateScripts = null, serverConfig = null, canvasId = '', playerCount = 1, viewPlayerIndex = 1, language = '' } = {}) {
+// templateRenumber：**真机保真开关**。真机导入地图时编辑器会给客户端模板重新编号，
+// 而 Lua 配置里写的是构建期的 guid ⇒ 所有 InstantiateClientUIControl(旧 guid) 返回 nil。
+// 模拟器默认按存档 guid 原样登记，于是这类"配置过期"缺陷在本地永远复现不出来
+// （2026-11-16 真机文字全灭、模拟器 82 条用例全绿就是这么来的）。
+// 传 templateRenumber = N 会把所有模板的登记键 +N，制造与真机同构的"配置过期"现场。
+export function startPlay(project, { templatesProject = null, scripts = [], sceneScripts = null, templateScripts = null, serverConfig = null, canvasId = '', playerCount = 1, viewPlayerIndex = 1, language = '', templateRenumber = 0 } = {}) {
   const sceneList = sceneScripts || scripts
   const templateList = templateScripts || scripts
   const compiled = compileProject(project, sceneList, canvasId)
@@ -239,7 +244,7 @@ export function startPlay(project, { templatesProject = null, scripts = [], scen
   const server = createServer({ playerCount: count, viewPlayerIndex: view })
   if (serverConfig) server.loadConfig({ ...serverConfig, playerCount: count, viewPlayerIndex: view })
   const runtimes = []
-  for (let i = 0; i < count; i += 1) runtimes.push(createPlayerRuntime(compiled, templateBundle, scripts, language))
+  for (let i = 0; i < count; i += 1) runtimes.push(createPlayerRuntime(compiled, templateBundle, scripts, language, templateRenumber))
   server.attachRuntimes(runtimes)
   for (const rt of runtimes) rt.addRoot(compiled.root)
   const session = {
